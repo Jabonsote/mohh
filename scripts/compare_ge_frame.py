@@ -80,10 +80,6 @@ import numpy as np
 
 from mohh.comparison.engine import _fmt
 from mohh.constants import EVAL_BUDGETS, N_EXPERIMENTS
-from mohh.core.utilities.algorithm.MO import (
-    compute_hypervolume,
-    non_dominated_sorting_vectorized,
-)
 from mohh.core.utilities.instance_utils import instance_paths
 from mohh.evaluation.algorithms import MOEA_Decomposition, NSGAII, SMS_MOEA
 from mohh.evaluation.operators.mutation import Swap_Mutation
@@ -93,9 +89,14 @@ from mohh.evaluation.problem.instance import Instance
 from mohh.llamea.fitness import (
     NADIR_FACTOR,
     compile_operator,
-    normalize_front,
 )
 from mohh.shared.operators import LLMOperator
+from mohh.shared.fronts import (
+    build_hv_frame_from_fronts,
+    hv_frame_bounds,
+    normalize_hv_front,
+    normalized_front_and_hypervolume,
+)
 from mohh.shared.reference import REFERENCE_OPERATORS, namespace_for
 from mohh.llamea.statistics import add_holm, paired_summary
 from mohh.parallel import available_cores
@@ -398,26 +399,8 @@ def _collect_fronts(operators, paths, args, protocols, params_snapshot,
 
 
 def _ge_frame(*point_sets):
-    """Reproduce el ``comprobate`` de ``evaluation/experiment.py``.
-
-    GE no usa directamente el primer frente no dominado si tiene una o dos
-    soluciones: las elimina y vuelve a calcular el frente. Eso evita fijar el
-    nadir con un frente que domina a todos los demas. No modifica la
-    evaluacion final; solo replica su criterio para el marco compartido.
-    """
-    points = [np.asarray(points, dtype=float) for points in point_sets
-              if points is not None and len(points)]
-    if not points:
-        return None
-    consolidated = set(map(tuple, np.vstack(points)))
-    best = non_dominated_sorting_vectorized(consolidated)[0]
-    while best and len(best) <= 2 and len(consolidated) > len(best):
-        for point in best:
-            consolidated.remove(point)
-        if not consolidated:
-            return None
-        best = non_dominated_sorting_vectorized(consolidated)[0]
-    return np.asarray(best, dtype=float) if best else None
+    """Construye el marco con el consolidado, NDS y comprobate originales."""
+    return build_hv_frame_from_fronts(point_sets)
 
 
 def _shared_frames(fronts, operators, protocols, paths, repeats,
@@ -462,30 +445,13 @@ def _hv_values(fronts, operators, protocols, frames, paths, repeats):
                     if frame is None or len(frame) == 0:
                         row.append(None)
                         continue
-                    vmin, vmax = frame.min(axis=0), frame.max(axis=0)
-                    if np.any(vmax == vmin):
-                        row.append(None)
-                        continue
                     if front is None or len(front) == 0:
                         failures[key] = "sin frente"
-                        row.append(0.0)
+                        row.append(None)
                         continue
-                    normalized = normalize_front(front, (vmin, vmax))
-                    if not np.all(np.isfinite(normalized)):
-                        failures[key] = "normalizacion no finita"
-                        row.append(0.0)
-                        continue
-                    # El protocolo GE no acota la caja de referencia.
-                    try:
-                        hv = compute_hypervolume(
-                            np.full(normalized.shape[1], NADIR_FACTOR),
-                            normalized,
-                        )
-                    except Exception as error:  # noqa: BLE001
-                        failures[key] = f"HV: {type(error).__name__}: {error}"
-                        row.append(0.0)
-                        continue
-                    row.append(float(hv))
+                    _normalized, hv = normalized_front_and_hypervolume(
+                        front, hv_frame_bounds(frame))
+                    row.append(hv)
                 values[(protocol, operator["name"], rep)] = row
     return values, failures
 
@@ -585,10 +551,11 @@ def _write_report(path, args, rows, comparisons, frames, operators, protocols,
            "generadas de nuevo con semilla determinista por instancia "
            "(`base + indice`)."),
         "",
-        "- Instancias sin escala (excluidas): "
+        "- Instancias sin puntos o con rango degenerado (diagnóstico; "
+        "se conserva el flujo numérico original): "
         + (", ".join(degenerate) if degenerate else "ninguna"),
         f"- Fallos de evaluacion contabilizados: {len(failures)} "
-        "(se cuentan como HV 0).",
+        "(se omiten del HV, como en la evaluacion original).",
     ]
     if fallbacks:
         lines.append(
@@ -744,13 +711,12 @@ def _save_frames(out_dir: str, paths: list[str], frames: list) -> list[dict]:
         folder = os.path.join(frames_dir, os.path.splitext(name)[0])
         os.makedirs(folder, exist_ok=True)
         _write_front(frame, os.path.join(folder, "best_front_consolidated.pof"))
-        vmin, vmax = frame.min(axis=0), frame.max(axis=0)
-        if np.all(vmax > vmin):
-            normalized = normalize_front(frame, (vmin, vmax))
-            _write_front(
-                normalized,
-                os.path.join(folder, "best_front_consolidated_norm.pof"),
-            )
+        normalized = normalize_hv_front(
+            frame, hv_frame_bounds(frame))
+        _write_front(
+            normalized,
+            os.path.join(folder, "best_front_consolidated_norm.pof"),
+        )
         record["front_file"] = os.path.join(
             folder, "best_front_consolidated.pof")
         records.append(record)

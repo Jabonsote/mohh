@@ -1,4 +1,4 @@
-"""Frentes no dominados, normalizacion y recorte al nadir.
+"""Frentes no dominados, normalizacion y calculo de HV compartido.
 
 Utilidades comunes de la evaluacion GE y de LLaMEA. Reexportadas desde
 `mohh.llamea.fitness` para mantener la firma publica existente.
@@ -15,13 +15,72 @@ NADIR_FACTOR = NADIR
 def normalize_front(front, bounds):
     """Normaliza un frente con limites (vmin, vmax) por objetivo.
 
-    Formula ``(f - vmin) / (vmax - vmin)``. Un objetivo degenerado
-    (``vmax == vmin``) da NaN: quien llama descarta esas instancias antes.
+    Formula ``(f - vmin) / (vmax - vmin)``. Los rangos degenerados conservan
+    el comportamiento numerico de NumPy.
     """
     vmin = np.asarray(bounds[0], dtype=float)
     vmax = np.asarray(bounds[1], dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
         return (np.asarray(front, dtype=float) - vmin) / (vmax - vmin)
+
+
+def normalized_hypervolume(front, bounds, reference_point=None):
+    """Aplica el calculo original de HV sin validar ni alterar entradas."""
+    normalized = normalize_hv_front(front, bounds)
+    if reference_point is None:
+        reference_point = np.full(len(bounds[0]), 1.1)
+    from mohh.core.utilities.algorithm.MO import compute_hypervolume
+
+    return compute_hypervolume(reference_point, normalized)
+
+
+def build_hv_frame(consolidated):
+    """Construye el frente de marco con NDS y comprobate del original.
+
+    ``consolidated`` es el set de tuplas del presupuesto y se modifica in situ
+    al retirar capas pequeñas, igual que en ``experiment.py``.
+    """
+    from mohh.core.utilities.algorithm.MO import non_dominated_sorting_vectorized
+
+    front = non_dominated_sorting_vectorized(consolidated)[0]
+    while len(front) <= 2 and len(consolidated) > len(front):
+        for point in front:
+            consolidated.remove(point)
+        front = non_dominated_sorting_vectorized(consolidated)[0]
+    return np.asarray(front)
+
+
+def build_hv_frame_from_fronts(fronts):
+    """Consolida frentes con el set de tuplas del protocolo original."""
+    consolidated = set()
+    for front in fronts:
+        if front is not None:
+            consolidated = consolidated.union(
+                [tuple(point) for point in front.tolist()])
+    if not consolidated:
+        return None
+    return build_hv_frame(consolidated)
+
+
+def hv_frame_bounds(front):
+    """Minimos y maximos por columna del frente del marco."""
+    return np.min(front, axis=0), np.max(front, axis=0)
+
+
+def normalize_hv_front(front, bounds):
+    """Normalizacion literal del protocolo de evaluacion original."""
+    vmin, vmax = bounds
+    return (front - vmin) / (vmax - vmin)
+
+
+def normalized_front_and_hypervolume(front, bounds):
+    """Devuelve el frente normalizado y su HV con referencia fija para K."""
+    vmin, _vmax = bounds
+    normalized = normalize_hv_front(front, bounds)
+    reference_point = np.full(len(vmin), 1.1)
+    from mohh.core.utilities.algorithm.MO import compute_hypervolume
+
+    return normalized, compute_hypervolume(reference_point, normalized)
 
 
 def clip_to_reference_box(front, nadir=NADIR_FACTOR):

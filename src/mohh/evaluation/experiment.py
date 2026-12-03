@@ -13,8 +13,14 @@ from itertools import product
 
 from mohh.evaluation.params import Params, set_params
 from mohh.core.utilities.instance_utils import instance_paths
-from mohh.core.utilities.algorithm.MO import compute_hypervolume, non_dominated_sorting_vectorized
 from mohh.core.utilities.metrics import RunMetrics
+from mohh.shared.fronts import (
+    build_hv_frame,
+    hv_frame_bounds,
+    normalize_front,
+    normalize_hv_front,
+    normalized_front_and_hypervolume,
+)
 
 from mohh.evaluation.problem.instance import Instance
 
@@ -244,8 +250,7 @@ def normalize(data: np.ndarray):
 
 
 def normalize_values(data: np.ndarray, vmin: float, vmax: float):
-
-    return (data - vmin) / (vmax - vmin)
+    return normalize_front(data, (vmin, vmax))
 
 
 def clip_to_nadir(front, nadir_point):
@@ -420,9 +425,6 @@ def run_experiments(experiment_path, results_paths, operators,
     done_dir = os.path.join(params["RESULTS_PATH"], ".done")
     os.makedirs(done_dir, exist_ok=True)
     failures_path = os.path.join(params["RESULTS_PATH"], "failures.json")
-    degenerate_path = os.path.join(params["RESULTS_PATH"], "degenerate.json")
-    hv_failures_path = os.path.join(params["RESULTS_PATH"], "hv_failures.json")
-
     for instance_path in instances:
 
         # Instance time
@@ -614,24 +616,10 @@ def run_experiments(experiment_path, results_paths, operators,
             if dumped:
                 print(f"  frentes crudos guardados en {dumped}")
 
-        # Evita un frente que domina a todos; para al agotar el consolidado.
-        def comprobate(front, consol):
-            while len(front) <= 2 and len(consol) > len(front):
-                for point in front:
-                    consol.remove(point)
-                front = non_dominated_sorting_vectorized(consol)[0]
-
-            return front
-
         # Get the best front per reached evaluation budget
         best_fronts = {}
         best_fronts_norm = {}
         boundaries = {}
-
-        # Compute Nadir point (n_obj must exist before best_fronts/metrics block below)
-        n_obj = instance.k_objectives
-        nadir_point = np.array([1.1] * n_obj) # Fixed for normalized PFAs
-        #nadir_point = compute_nadir_point(set(best_front))
 
         for label in eval_labels:
 
@@ -641,39 +629,17 @@ def run_experiments(experiment_path, results_paths, operators,
             metrics = RunMetrics()
 
             metrics.start("metrics_nds", category="metrics")
-            best_front = non_dominated_sorting_vectorized(consolidated[label])[0]
-            best_front = comprobate(best_front, consolidated[label])
+            best_front = build_hv_frame(consolidated[label])
             metrics.stop("metrics_nds")
 
-            # Limites del marco: los del frente no dominado consolidado, como
-            # en el original. Con todos los puntos evaluados la caja crece
-            # (hasta x78 de HV) y la comparacion con el original deja de ser
-            # valida.
-            min_val, max_val = np.min(best_front, axis=0), np.max(best_front, axis=0)
-
-            # Guarda de marco degenerado: si algun objetivo no tiene rango, la
-            # normalizacion divide por cero y el HV sale NaN/inf. Es un fallo
-            # de la instancia, no del operador: se excluye para todos (igual
-            # que `hv_values` del harness de comparacion) y se registra.
-            span = np.asarray(max_val, dtype=float) - np.asarray(min_val, dtype=float)
-            if not np.all(np.isfinite(span)) or np.any(span <= 0):
-                reason = f"marco degenerado (span={span.tolist()})"
-                print(f"  AVISO: {instance_name} [{label}] {reason}; "
-                      f"se omite el HV de ese presupuesto")
-                RunMetrics().record("degenerate_frames", {
-                    "instance": instance_name,
-                    "label": label,
-                    "span": span.tolist(),
-                    "size": int(len(best_front)),
-                })
-                _merge_json(degenerate_path, {f"{instance_name}|{label}": reason})
-                continue
+            min_val, max_val = hv_frame_bounds(best_front)
+            nadir_point = np.full(len(min_val), 1.1)
 
             boundaries[label] = [min_val, max_val]
 
             best_fronts[label] = best_front
-            best_fronts_norm[label] = clip_to_nadir(
-                normalize_values(best_front, min_val, max_val), nadir_point)
+            best_fronts_norm[label] = normalize_hv_front(
+                best_front, boundaries[label])
 
             metrics.record("best_fronts", {
                 "instance": instance_name,
@@ -681,7 +647,7 @@ def run_experiments(experiment_path, results_paths, operators,
                 "size": int(len(best_front)),
                 "vmin": min_val.tolist() if hasattr(min_val, "tolist") else list(min_val),
                 "vmax": max_val.tolist() if hasattr(max_val, "tolist") else list(max_val),
-                "nadir_ref_point": [1.1] * int(n_obj),
+                "nadir_ref_point": nadir_point.tolist(),
             })
 
         for evals in eval_labels:
@@ -699,50 +665,11 @@ def run_experiments(experiment_path, results_paths, operators,
 
             for model_operators in fronts_model_level[evals].keys():
 
-                # Columna indexada por NUMERO de experimento (no por posicion en
-                # la lista): si una repeticion no llego al presupuesto o fallo,
-                # su hueco queda como NaN. Antes, una lista mas corta que
-                # `n_experiments` desalineaba el experimento mediano y rompia el
-                # DataFrame.
-                column_data = [np.nan] * n_experiments
-                experiment_keys = [f"Experiment {i:03d}"
-                                   for i in range(1, n_experiments + 1)]
+                column_data = []
 
                 for experiment_key, front in fronts_model_level[evals][model_operators].items():
-
-                    try:
-                        position = int(experiment_key.split()[-1]) - 1
-                    except (ValueError, IndexError):
-                        position = experiment_keys.index(experiment_key)
-
-                    # Un HV que falla (NaN en el frente, punto fuera de la caja,
-                    # excepcion de pymoo) deja la celda como NaN y se registra:
-                    # no puede tumbar la instancia entera. Los frentes ya estan
-                    # en `fronts_npz/`, asi que se puede recalcular despues.
-                    try:
-                        normalized_front = normalize_values(
-                            front, boundaries[evals][0], boundaries[evals][1])
-                        normalized_front = clip_to_nadir(normalized_front,
-                                                         nadir_point)
-                        hv = float(compute_hypervolume(nadir_point,
-                                                       normalized_front))
-                        if not np.isfinite(hv):
-                            raise ValueError(f"HV no finito ({hv})")
-                    except Exception as error:  # noqa: BLE001 - celda, no instancia
-                        reason = f"{type(error).__name__}: {error}"
-                        RunMetrics().record("hv_failures", {
-                            "instance": instance_name,
-                            "label": evals,
-                            "config": model_operators,
-                            "experiment": experiment_key,
-                            "reason": reason,
-                        })
-                        _merge_json(hv_failures_path, {
-                            f"{instance_name}|{evals}|{model_operators}|{experiment_key}": reason,
-                        })
-                        print(f"  AVISO: HV fallido {model_operators} "
-                              f"{experiment_key} [{evals}]: {reason}")
-                        continue
+                    normalized_front, hv = normalized_front_and_hypervolume(
+                        front, boundaries[evals])
 
                     metrics.record("hypervolumes", {
                         "instance": instance_name,
@@ -752,33 +679,25 @@ def run_experiments(experiment_path, results_paths, operators,
                         "hypervolume": hv,
                         "front_size": int(normalized_front.shape[0]),
                         "normalized": True,
-                        "ref_point": [1.1] * int(n_obj),
+                        "ref_point": nadir_point.tolist(),
                     })
                     metrics.increment("hypervolumes", "count")
 
-                    column_data[position] = hv
+                    column_data.append(hv)
 
-                # Experimento mediano entre los que SI tienen HV valido. Se
-                # guarda la CLAVE real, no una reconstruccion por indice.
-                valid = [i for i, value in enumerate(column_data)
-                         if np.isfinite(value)]
-                if not valid:
-                    continue
-
-                order = sorted(valid, key=lambda i: column_data[i])
-                median_pos = order[len(order) // 2]
-                median_key = experiment_keys[median_pos]
+                median_index = int(
+                    np.argsort(column_data)[len(column_data) // 2]) + 1
+                median_key = f"Experiment {median_index:03d}"
                 median_front = fronts_model_level[evals][model_operators][median_key]
-                median_front_norm = clip_to_nadir(
-                    normalize_values(median_front, boundaries[evals][0], boundaries[evals][1]),
-                    nadir_point)
+                median_front_norm = normalize_hv_front(
+                    median_front, boundaries[evals])
 
                 metrics.record("median_fronts", {
                     "instance": instance_name,
                     "label": evals,
                     "config": model_operators,
                     "median_experiment": median_key,
-                    "median_hypervolume": float(column_data[median_pos]),
+                    "median_hypervolume": float(column_data[median_index - 1]),
                 })
 
                 # Save median front (I/O is logged separately from compute)

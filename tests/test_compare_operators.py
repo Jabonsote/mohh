@@ -22,26 +22,16 @@ def _operators():
     return [("a", None, "llamea", "code"), ("b", None, "classic", "ox")]
 
 
-def test_failed_front_counts_as_zero_or_is_excluded():
+def test_failed_front_is_omitted_from_hypervolume():
     protocols = [("MOEAD", False)]
     fronts = {
         ("MOEAD", "a", 0, 0): np.empty((0, 0)),
         ("MOEAD", "b", 0, 0): np.array([[0.0, 1.0], [1.0, 0.0]]),
     }
-    failures = {("MOEAD", "a", 0, 0): "RuntimeError: boom"}
-
-    zero = compare.hv_values(fronts, _operators(), protocols, [_frame()], 1,
-                             [None], failures=failures, fail_policy="zero")
-    assert zero[("MOEAD", "a", 0)] == [0.0]
-    assert zero[("MOEAD", "b", 0)][0] > 0.0
-
-    excluded = compare.hv_values(fronts, _operators(), protocols, [_frame()], 1,
-                                 [None], failures=failures, fail_policy="exclude")
-    assert excluded[("MOEAD", "a", 0)] == [None]
-
-    with pytest.raises(RuntimeError, match="fallo en MOEAD a"):
-        compare.hv_values(fronts, _operators(), protocols, [_frame()], 1,
-                          [None], failures=failures, fail_policy="abort")
+    values = compare.hv_values(fronts, _operators(), protocols, [_frame()], 1,
+                               [None])
+    assert values[("MOEAD", "a", 0)] == [None]
+    assert values[("MOEAD", "b", 0)][0] > 0.0
 
 
 def test_shared_frame_ignores_failed_front_but_uses_the_rest():
@@ -109,6 +99,39 @@ def test_load_operator_rejects_an_unknown_project_crossover():
         compare.load_operator("x=project:SBX")
 
 
+def test_hv_profiles_select_independent_participant_sets():
+    operators = [
+        ("ge_best", None, "ge", "expression"),
+        ("llamea", None, "llamea", "code"),
+        ("cx", None, "project", "CX_Cross"),
+        ("pmx", None, "project", "PMX_Cross"),
+        ("ox", None, "classic", "ox"),
+    ]
+
+    selected = {
+        profile: {operator[0] for operator in
+                  compare.select_profile_operators(operators, profile)}
+        for profile in compare.HV_PROFILES
+    }
+
+    assert selected == {
+        "ge_vs_classics": {"ge_best", "cx", "pmx"},
+        "llamea_vs_classics": {"llamea", "cx", "pmx"},
+        "llamea_vs_ge": {"llamea", "ge_best"},
+        "all": {"ge_best", "llamea", "cx", "pmx"},
+    }
+    assert selected["ge_vs_classics"].isdisjoint(
+        {"llamea", "ox"})
+
+
+def test_hv_profile_requires_all_declared_participant_families():
+    with pytest.raises(SystemExit, match="requiere participantes"):
+        compare.select_profile_operators(
+            [("ge", None, "ge", "expression")],
+            "ge_vs_classics",
+        )
+
+
 def test_project_pmx_returns_two_valid_permutations():
     from types import SimpleNamespace
 
@@ -171,7 +194,6 @@ def test_parse_groups_and_contrasts():
 
 def test_group_contrasts_compares_two_groups():
     protocols = [("MOEAD", False)]
-    operators = [("ox", None, "classic", "ox"), ("llamea", None, "llamea", "code")]
     fronts = {
         ("MOEAD", "ox", 0, 0): np.array([[0.0, 1.0], [1.0, 0.0]]),
         ("MOEAD", "llamea", 0, 0): np.array([[0.5, 0.5]]),
@@ -189,6 +211,18 @@ def test_group_contrasts_compares_two_groups():
     assert contrast["baseline_group"] == "base"
     assert contrast["pairs"] == 1
     assert contrast["wins"] == 1
+
+    unrelated_fronts = {
+        **fronts,
+        ("MOEAD", "unrelated", 0, 0): np.array([[-10.0, 1.0], [1.0, -10.0]]),
+    }
+    unrelated_rows = rows + [
+        {"operator": "unrelated", "kind": "classic", "runs": 1, "mean": 0.2},
+    ]
+    unrelated_results = compare.group_contrasts(
+        unrelated_fronts, unrelated_rows, protocols, 1, 1,
+        {"base": ["ox"], "nuevo": ["llamea"]}, [("nuevo", "base")])
+    assert unrelated_results == results
 
 
 def test_reference_history_stays_aligned_when_a_classic_appears_late():

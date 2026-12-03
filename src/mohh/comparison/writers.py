@@ -313,19 +313,12 @@ def write_report(path, name, args, rows, comparisons, frames, scores, values,
     ]
     degenerate = [os.path.basename(args.paths[i]) for i, f in enumerate(frames)
                   if f is None or np.any(f.max(axis=0) == f.min(axis=0))]
-    lines += ["- Instancias sin escala (excluidas de la media): "
+    lines += ["- Instancias sin puntos o con rango degenerado (diagnóstico; "
+              "se conserva el flujo numérico original): "
               + (", ".join(degenerate) if degenerate else "ninguna"), ""]
     if failures:
-        if args.fail_policy == "zero":
-            policy_note = ("Un fallo cuenta como HV 0; no se descarta la "
-                           "instancia.")
-        elif args.fail_policy == "exclude":
-            policy_note = ("Un fallo descarta esa celda; la media de cada "
-                           "operador usa sus celdas completadas (no pareado).")
-        else:
-            policy_note = "Un fallo aborta la comparacion."
         lines += [f"- Celdas de fallo contabilizadas: {len(failures)} "
-                  f"(politica `{args.fail_policy}`). {policy_note} "
+                  "(se omiten del HV, como en la evaluacion original). "
                   "Una corrida que falla deja una celda por presupuesto.", ""]
         for key, reason in sorted(failures.items()):
             index = key[-1] if len(key) == 5 else key[3]

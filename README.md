@@ -124,7 +124,9 @@ mohh-post gen --help
 
 The implementations live in `src/mohh/postanalysis/`. Invoke them only through `mohh-post <subcommand>`.
 
-Standalone comparison scripts are not part of `mohh-post`: `scripts/compare_operators.py` re-evaluates discovered and classic operators under one shared frame with paired seeds and reports Wilcoxon/Holm statistics; `scripts/compare_ge_frame.py` uses the GE evaluation harness for a direct comparison with a generation experiment.
+Standalone comparison scripts are not part of `mohh-post`. `scripts/compare_operators.py` re-evaluates operators with paired seeds and reports Wilcoxon/Holm statistics. Its `--profile` option selects independent GE-vs-classics, LLaMEA-vs-classics, LLaMEA-vs-GE, or all-participant frames. `scripts/compare_ge_frame.py` uses the GE evaluation harness; `--frame-operators` selects which participants build that run's shared frame.
+
+HV frame construction, normalization, and calculation use one shared implementation in `src/mohh/shared/fronts.py`. It follows the original protocol: consolidate and deduplicate, apply the original non-dominated sorting and `comprobate`, normalize directly by the frame's per-objective minima and maxima, and calculate with `pymoo.HV` using a reference of `1.1` in each objective. No clipping or additional numeric filtering is applied; degenerate and out-of-reference values retain the underlying NumPy/pymoo behavior. Frames are independent per profile, instance, and evaluation budget.
 
 ## LLaMEA search
 

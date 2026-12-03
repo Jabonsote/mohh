@@ -10,8 +10,11 @@ valida:
     los operadores: comparacion pareada, varianza reducida);
   * **un solo marco por instancia**, el frente no dominado consolidado de
     *todas* las configuraciones (todos los operadores x todas las repeticiones),
-    normalizado con `(f - vmin) / (vmax - vmin)` y nadir fijo `[1.1] * K`, igual
-    que `experiment.py`. Si una instancia no tiene escala se excluye y se reporta;
+    normalizado con `(f - vmin) / (vmax - vmin)` y referencia `[1.1] * K`, igual
+    que `experiment.py`. Los casos numericos especiales siguen el flujo original;
+  * **perfiles seleccionables** (`--profile`): `ge_vs_classics`,
+    `llamea_vs_classics`, `llamea_vs_ge` y `all`. Cada perfil se ejecuta por
+    separado y conserva su propio marco;
   * **N repeticiones independientes** (por defecto 31, como `N_EXPERIMENTS` de
     la evaluacion GE) para estimar el ruido y hacer una prueba no parametrica
     pareada (Wilcoxon), con intervalo de confianza de la diferencia y ajuste
@@ -27,9 +30,8 @@ valida:
     `--mutation-both` evalua con y sin `Swap_Mutation`. `--ge-protocol` activa
     el protocolo de la evaluacion GE (MOEAD, NSGAII y SMSEMOA; ambas mutaciones;
     300/105; 31 repeticiones);
-  * un fallo de evaluacion (operador que lanza una excepcion en una instancia)
-    se puntua con HV 0 para conservar el pareado; descartarlo sesgaria
-    la media. ``--fail-policy`` permite abortar o excluir.
+  * los resultados sin frente se omiten del HV, como en la evaluacion original;
+    sus causas se conservan en `failures.json`.
   * **todo se guarda** para no repetir el MOEA: `fronts.npz`, `failures.json`,
     CSV por instancia y por operador, contrastes, frentes `.pof` (formato del
     original) y `evaluation.json`. Con `--load-fronts` se reanaliza sin MOEA.
@@ -52,7 +54,8 @@ Uso:
     python scripts/compare_operators.py \
         --operator pmx=project:PMX_Cross --operator cx=project:CX_Cross \
         --operator llamea=results/searches/<exp>/llamea_best_operator.py \
-        --split test --repeats 31 --name llamea_vs_pmx_cx_original --ge-protocol
+        --profile llamea_vs_classics --split test --repeats 31 \
+        --name llamea_vs_pmx_cx_original --ge-protocol
 
     # Tabla final con el protocolo GE completo (caro):
     python scripts/compare_operators.py ... --ge-protocol
@@ -75,7 +78,6 @@ from datetime import datetime
 import numpy as np
 
 from mohh.constants import EVAL_BUDGETS, N_EXPERIMENTS
-from mohh.core.utilities.algorithm.MO import compute_hypervolume
 from mohh.core.utilities.instance_utils import instance_paths
 from mohh.evaluation.operators.crossover import CX_Cross, PMX_Cross
 from mohh.evaluation.results_layout import (
@@ -88,13 +90,9 @@ from mohh.evaluation.results_layout import (
 )
 from mohh.llamea.fitness import (
     NADIR_FACTOR,
-    _consolidated_frame,
     build_evaluator,
-    clip_to_reference_box,
-    comprobate_frame,
     compile_operator,
     uses_unseeded_rng,
-    normalize_front,
 )
 from mohh.shared.mo import (
     _solve_front_namespace,
@@ -156,6 +154,13 @@ PROJECT_CROSSOVERS = {
     "CX_Cross": CX_Cross,
 }
 
+HV_PROFILES = {
+    "ge_vs_classics": {"ge", "cx", "pmx"},
+    "llamea_vs_classics": {"llamea", "cx", "pmx"},
+    "llamea_vs_ge": {"llamea", "ge"},
+    "all": {"ge", "llamea", "cx", "pmx"},
+}
+
 
 def project_crossover(source):
     """Instancia un cruce del proyecto por nombre (`PMX_Cross`, `CX_Cross`)."""
@@ -167,6 +172,33 @@ def project_crossover(source):
             f"(disponibles: {', '.join(sorted(PROJECT_CROSSOVERS))})"
         ) from None
     return cls(prob=1.0)
+
+
+def _profile_family(operator):
+    _name, _namespace, kind, source = operator
+    if kind in {"ge", "llamea"}:
+        return kind
+    if kind in {"classic", "classic2", "project"}:
+        source = str(source).lower()
+        if source in {"cx", "cx_cross"}:
+            return "cx"
+        if source in {"pmx", "pmx_cross"}:
+            return "pmx"
+    return None
+
+
+def select_profile_operators(operators, profile):
+    """Selecciona los participantes requeridos por un marco de HV."""
+    required = HV_PROFILES[profile]
+    selected = [operator for operator in operators
+                if _profile_family(operator) in required]
+    present = {_profile_family(operator) for operator in selected}
+    missing = required - present
+    if missing:
+        raise SystemExit(
+            f"el perfil {profile!r} requiere participantes: "
+            f"{', '.join(sorted(missing))}")
+    return selected
 
 
 def load_operator(spec):
@@ -378,9 +410,8 @@ def collect_fronts(operators, paths, args, protocols, existing=None,
     repeticion), esos se reutilizan: sirve para agregar operadores a una
     comparacion ya corrida sin repetir el MOEA de los demas.
 
-    Una excepcion se guarda como frente vacio. Asi ``hv_values`` puede contarla
-    como HV 0 en el par (o abortar con ``--fail-policy abort``) en lugar de
-    eliminar la repeticion entera. No hay timeout por instancia: el MOEA ya
+    Una excepcion se guarda como frente vacio y se omite del HV, como en el
+    flujo original. No hay timeout por instancia: el MOEA ya
     esta acotado por generaciones y un limite fijo mataba corridas largas en
     instancias dificiles, perdiendo el frente ya calculado.
     """
@@ -529,6 +560,10 @@ def main():
                         help="Experimento GE del que tomar sus operadores "
                              "(`<modelo>_operators.txt`: Best/Middle/Worst). "
                              "Repetible.")
+    parser.add_argument("--profile", choices=sorted(HV_PROFILES),
+                        help="perfil de participantes con marco independiente: "
+                             "ge_vs_classics, llamea_vs_classics, llamea_vs_ge "
+                             "o all")
     parser.add_argument("--group", action="append", default=[],
                         help="grupo=nombre1,nombre2: agrupa operadores para "
                              "los contrastes entre grupos. Repetible.")
@@ -570,11 +605,6 @@ def main():
                              "report); por defecto 30k si se evaluo, y si no "
                              "el primero; con GE_PROTOCOL=1 se evaluan los "
                              "tres (10k/30k/50k) y se escriben los tres")
-    parser.add_argument("--fail-policy", choices=["zero", "exclude", "abort"],
-                        default="zero",
-                        help="que hacer si un operador falla en una instancia: "
-                             "zero = HV 0 (default, conserva el par); exclude = "
-                             "descarta el par; abort = detiene la comparacion.")
     parser.add_argument("--save-fronts", action="store_true", default=True,
                         help="guarda los frentes en fronts.npz (por defecto: "
                              "permite reanalizar sin repetir el MOEA)")
@@ -624,6 +654,8 @@ def main():
                 "(se esperaba un archivo `<modelo>_operators.txt`)")
         for label, expression in found.items():
             operators.append((label, ge_namespace(expression), "ge", expression))
+    if args.profile:
+        operators = select_profile_operators(operators, args.profile)
     if not operators:
         raise SystemExit("indica al menos un operador con --operator o "
                          "--ge-operators")
@@ -633,6 +665,8 @@ def main():
         raise SystemExit(f"nombres de operador repetidos: {sorted(duplicated)}")
 
     name = args.name or "vs_".join(n for n, _ns, _k, _src in operators)
+    if args.profile:
+        name = f"{name}_{args.profile}"
     out_dir = os.path.join(args.out, name)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -719,13 +753,8 @@ def main():
                               args.repeats, labels, out_dir=out_dir)
     _log(f"FASE 1/5 lista: {len(frames_all)} marcos")
     _log("FASE 2/5: hipervolumenes de cada (protocolo, operador, repeticion)")
-    hv_problems = {}
     values = hv_values(fronts, operators, protocols, frames_all, args.repeats,
-                       labels, failures=failures, fail_policy=args.fail_policy,
-                       problems=hv_problems)
-    if hv_problems:
-        save_json(out_dir, "hv_problems.json", hv_problems)
-        _log(f"  AVISO: {len(hv_problems)} celda(s) sin HV (ver hv_problems.json)")
+                       labels)
     _log("FASE 2/5 lista")
 
     # El analisis (resumen, contrastes, report) se hace sobre el presupuesto
@@ -752,8 +781,8 @@ def main():
         rows = summarize(scores, operators)
         comparisons = add_holm(pairwise(scores, operators, rows))
         pairwise_results = add_holm(
-            pairwise_design(fronts, rows, protocols, len(args.paths), args.repeats,
-                            failures=failures, fail_policy=args.fail_policy)
+            pairwise_design(fronts, rows, protocols, len(args.paths),
+                            args.repeats)
         )
         stability = rank_stability(scores, operators)
 
@@ -761,8 +790,7 @@ def main():
         if contrasts:
             group_results = add_holm(
                 group_contrasts(fronts, rows, protocols, len(args.paths),
-                                args.repeats, groups, contrasts,
-                                failures=failures, fail_policy=args.fail_policy)
+                                args.repeats, groups, contrasts)
             )
 
         result = {
@@ -786,12 +814,12 @@ def main():
                 "mutation": args.mutation,
                 "mutation_both": args.mutation_both,
                 "ge_protocol": args.ge_protocol,
+                "profile": args.profile,
                 "protocols": [
                     {"solver": solver, "mutation": mutation,
                      "name": protocol_name(solver, mutation)}
                     for solver, mutation in protocols
                 ],
-                "fail_policy": args.fail_policy,
                 "frame": "consolidated over every operator and repetition",
                 "nadir_factor": NADIR_FACTOR,
                 "degenerate_instances": [
@@ -873,6 +901,7 @@ def main():
         traceback.print_exc()
         print(f"AVISO: el analisis fallo ({type(error).__name__}: {error}); "
               "los frentes estan en fronts.npz (reanuda con --load-fronts).")
+        raise
     print(f"Guardado en {out_dir}")
     print("  hv_por_instancia.csv  resumen_operadores.csv  contrastes.csv")
     print("  fronts.npz (reutilizable con --load-fronts)  evaluation.json")

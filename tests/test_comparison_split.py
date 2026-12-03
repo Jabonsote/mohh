@@ -4,6 +4,8 @@ Los tests de regresion se importan: el objetivo es comprobar que el traslado no
 cambio el comportamiento, no duplicar los casos.
 """
 
+import numpy as np
+
 import scripts.compare_ge_frame as ge_frame
 import scripts.compare_operators as compare
 from mohh.comparison import engine, writers
@@ -11,7 +13,7 @@ from mohh.shared import mo
 
 # Reutilizacion literal de las regresiones del arnes original.
 from test_compare_operators import (  # noqa: F401
-    test_failed_front_counts_as_zero_or_is_excluded,
+    test_failed_front_is_omitted_from_hypervolume,
     test_ge_layout_matches_the_original_evaluation,
     test_group_contrasts_compares_two_groups,
     test_load_operator_reads_a_ge_operator,
@@ -92,9 +94,71 @@ def test_solve_task_lee_solve_front_snapshots_del_namespace_del_script(
 
 def test_ge_frame_reutiliza_el_formateo_y_conserva_su_marco():
     assert ge_frame._fmt is engine._fmt
-    # Estas funciones difieren del motor comun (peeling de GE, sin clipping,
-    # operadores como dict): se conservan en el script.
+    # Las funciones GE conservan su API de operadores como dict y delegan el
+    # cálculo del marco y del HV en la implementación compartida.
     for name in ("_ge_frame", "_shared_frames", "_hv_values",
                  "_per_run_scores", "_summarize", "_comparisons",
                  "_protocol_name", "_write_report"):
         assert callable(getattr(ge_frame, name))
+
+
+def test_engine_conserva_el_comportamiento_pymoo_fuera_de_la_referencia():
+    from mohh.core.utilities.algorithm.MO import compute_hypervolume
+
+    key = ("MOEAD", "bad", 0, 0)
+    front = np.array([[1.2, 0.5]])
+    normalized = (front - np.array([0.0, 0.0])) / np.array([1.0, 1.0])
+    values = engine.hv_values(
+        {key: front},
+        [("bad", None, "llamea", None)],
+        [("MOEAD", False)],
+        [np.array([[0.0, 0.0], [1.0, 1.0]])],
+        1,
+        [None],
+    )
+
+    assert values[("MOEAD", "bad", 0)] == [
+        compute_hypervolume(np.array([1.1, 1.1]), normalized)]
+
+
+def test_ge_comparison_conserva_el_comportamiento_pymoo_fuera_de_referencia():
+    from mohh.core.utilities.algorithm.MO import compute_hypervolume
+
+    operator = {"name": "bad"}
+    key = ("MOEAD", "bad", 0, 0)
+    front = np.array([[1.2, 0.5]])
+    normalized = (front - np.array([0.0, 0.0])) / np.array([1.0, 1.0])
+    values, failures = ge_frame._hv_values(
+        {key: front},
+        [operator],
+        [("MOEAD", False)],
+        [np.array([[0.0, 0.0], [1.0, 1.0]])],
+        ["instance"],
+        1,
+    )
+
+    assert values[("MOEAD", "bad", 0)] == [
+        compute_hypervolume(np.array([1.1, 1.1]), normalized)]
+    assert not failures
+
+
+def test_shared_frame_keeps_each_budget_independent():
+    fronts = {
+        ("MOEAD", "op", 0, "10k", 0): np.array([[0.0, 1.0], [1.0, 0.0]]),
+        ("MOEAD", "op", 0, "30k", 0): np.array([[10.0, 11.0], [11.0, 10.0]]),
+    }
+
+    frames = engine.shared_frame(
+        fronts,
+        [("op", None, "llamea", None)],
+        [("MOEAD", False)],
+        1,
+        1,
+        ["10k", "30k"],
+    )
+
+    assert set(map(tuple, frames[("10k", 0)])) == {
+        tuple(point) for point in fronts[("MOEAD", "op", 0, "10k", 0)]}
+    assert set(map(tuple, frames[("30k", 0)])) == {
+        tuple(point) for point in fronts[("MOEAD", "op", 0, "30k", 0)]}
+    assert not np.array_equal(frames[("10k", 0)], frames[("30k", 0)])

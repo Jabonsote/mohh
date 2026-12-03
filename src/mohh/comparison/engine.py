@@ -8,12 +8,10 @@ import time
 
 import numpy as np
 
-from mohh.core.utilities.algorithm.MO import compute_hypervolume
-from mohh.llamea.fitness import (
-    NADIR_FACTOR,
-    clip_to_reference_box,
-    comprobate_frame,
-    normalize_front,
+from mohh.shared.fronts import (
+    build_hv_frame_from_fronts,
+    hv_frame_bounds,
+    normalized_front_and_hypervolume,
 )
 from mohh.shared.statistics import minimum_detectable_difference, paired_summary
 
@@ -23,19 +21,8 @@ def protocol_name(solver, mutation):
 
 
 def _frame_from_points(pieces):
-    """Marco de normalizacion de una instancia, como en `experiment.py`.
-
-    El original consolida los puntos de todos los operadores evaluados, saca
-    el frente no dominado (`best_front`), le aplica `comprobate` y de ahi
-    salen los limites (min/max por objetivo) con los que se normaliza cada
-    frente antes de integrar hasta el nadir fijo ``[1.1] * K``.
-    """
-    points = [np.asarray(piece, dtype=float) for piece in pieces
-              if piece is not None and len(piece)]
-    if not points:
-        return None
-    union = np.unique(np.vstack(points), axis=0)
-    return comprobate_frame(union)
+    """Construye el marco con el consolidado, NDS y comprobate originales."""
+    return build_hv_frame_from_fronts(pieces)
 
 
 def _log(message):
@@ -44,60 +31,29 @@ def _log(message):
 
 
 def _safe_frame(pieces, context=""):
-    """`_frame_from_points` que no aborta el analisis si el marco es degenerado.
-
-    Un marco degenerado (todos los puntos iguales en algun objetivo, NaN) deja
-    los HV de esa instancia a ``None``; el resto de la comparacion sigue.
-    """
-    try:
-        return _frame_from_points(pieces)
-    except Exception as error:  # noqa: BLE001 - se registra y se excluye
-        _log(f"  AVISO: marco degenerado {context}: "
-             f"{type(error).__name__}: {error}")
-        return None
+    """Alias conservado para los llamadores que esperan el helper histórico."""
+    return _frame_from_points(pieces)
 
 
 def shared_frame(fronts, operators, protocols, n_instances, repeats, labels,
                  out_dir=None):
     """Marco por instancia y presupuesto: frente consolidado de todo.
 
-    Un fallo al construir el marco (p. ej. un frente degenerado que hace
-    fallar la NDS) se registra y deja ``None`` para esa instancia: el HV de
-    todos sus operadores sera ``None`` (exclusion) en vez de abortar el
-    analisis entero.
+    Un consolidado vacío se representa con ``None``. Los rangos degenerados y
+    demás casos numéricos se dejan al flujo original de normalización y pymoo.
     """
     frames = {}
-    degenerate = {}
     total = len(labels) * n_instances
     done = 0
     started = time.time()
     for label in labels:
         for index in range(n_instances):
-            try:
-                pieces = [fronts.get((protocol_name(solver, mutation), name, rep,
-                                      label, index))
-                          for solver, mutation in protocols
-                          for name, _ns, _kind, _src in operators
-                          for rep in range(repeats)]
-                pieces = [p for p in pieces if p is not None and len(p)]
-                frame = _frame_from_points(pieces)
-                # Un marco con un objetivo sin rango normaliza dividiendo por
-                # cero (HV NaN): se excluye entero, como en experiment.py.
-                if frame is not None and len(frame):
-                    span = (np.asarray(frame.max(axis=0), dtype=float)
-                            - np.asarray(frame.min(axis=0), dtype=float))
-                    if not np.all(np.isfinite(span)) or np.any(span <= 0):
-                        degenerate[f"{label}|{index}"] = (
-                            f"marco degenerado (span={span.tolist()})")
-                        frame = None
-            except Exception as error:  # noqa: BLE001 - se registra y sigue
-                frame = None
-                degenerate[f"{label}|{index}"] = (
-                    f"{type(error).__name__}: {error}")
-            if frame is None:
-                degenerate.setdefault(
-                    f"{label}|{index}",
-                    "sin puntos o marco degenerado (vmin == vmax)")
+            pieces = [fronts.get((protocol_name(solver, mutation), name, rep,
+                                  label, index))
+                      for solver, mutation in protocols
+                      for name, _ns, _kind, _src in operators
+                      for rep in range(repeats)]
+            frame = _frame_from_points(pieces)
             frames[(label, index)] = frame
             done += 1
             if done % 5 == 0 or done == total:
@@ -106,30 +62,16 @@ def shared_frame(fronts, operators, protocols, n_instances, repeats, labels,
                 _log(f"  marcos consolidados: {done}/{total} "
                      f"({elapsed:.0f}s, "
                      f"{elapsed / done * pending:.0f}s restantes)")
-    if degenerate:
-        _log(f"  AVISO: {len(degenerate)} marco(s) degenerados/excluidos")
-        # Import local: writers importa de engine (evita ciclo al cargar).
-        from mohh.comparison.writers import save_json
-        save_json(out_dir, "degenerate.json", degenerate)
     return frames
 
 
-def hv_values(fronts, operators, protocols, frames, repeats, labels,
-              failures=None, fail_policy="zero", problems=None):
+def hv_values(fronts, operators, protocols, frames, repeats, labels):
     """HV de cada (operador, repeticion, instancia) en el marco comun.
 
-    ``frame is None`` significa que la instancia no tiene escala (``vmin ==
-    vmax``) y se excluye para todos los operadores, como en
-    ``experiment.py``. Un frente vacio es un fallo del operador en esa
-    instancia: ``fail_policy="zero"`` asigna HV 0, ``"exclude"`` elimina
-    el par y ``"abort"`` detiene la comparacion.
-
-    ``problems`` (dict opcional) acumula las celdas que no pudieron
-    calcularse: un fallo de HV no aborta el analisis, se excluye y se reporta
-    en ``hv_problems.json``.
+    Los frentes disponibles se normalizan directamente con los limites del
+    marco y se entregan a pymoo. Los resultados sin frente quedan omitidos
+    (``None``), como en el flujo original.
     """
-    failures = failures or {}
-    problems = problems if problems is not None else {}
     values = {}
     # `frames` puede ser un dict por presupuesto (claves (label, index)) o una
     # lista aplanada al presupuesto de analisis (claves por indice).
@@ -153,44 +95,12 @@ def hv_values(fronts, operators, protocols, frames, repeats, labels,
                         row.append(None)
                         continue
                     if front is None or len(front) == 0:
-                        reason = failures.get(key, "sin frente")
-                        if fail_policy == "abort":
-                            raise RuntimeError(
-                                f"fallo en {protocol} {name} rep={rep} "
-                                f"inst={index}: {reason}"
-                            )
-                        if fail_policy == "zero":
-                            row.append(0.0)
-                        else:
-                            row.append(None)
-                        continue
-                    try:
-                        vmin, vmax = frame.min(axis=0), frame.max(axis=0)
-                        if np.any(vmax == vmin):
-                            problems[
-                                "|".join(str(part) for part in key)
-                            ] = "marco degenerado (vmax == vmin)"
-                            row.append(None)
-                            continue
-                        normalized = normalize_front(front, (vmin, vmax))
-                        if not np.all(np.isfinite(normalized)):
-                            problems[
-                                "|".join(str(part) for part in key)
-                            ] = "frente normalizado no finito"
-                            row.append(None)
-                            continue
-                        normalized = clip_to_reference_box(normalized)
-                        hv = float(compute_hypervolume(
-                            np.full(normalized.shape[1], NADIR_FACTOR),
-                            normalized
-                        ))
-                        if not np.isfinite(hv):
-                            raise ValueError(f"HV no finito ({hv})")
-                        row.append(hv)
-                    except Exception as error:  # noqa: BLE001 - se excluye la celda
-                        problems["|".join(str(part) for part in key)] = (
-                            f"{type(error).__name__}: {error}")
                         row.append(None)
+                        continue
+                    bounds = hv_frame_bounds(frame)
+                    _normalized, hv = normalized_front_and_hypervolume(
+                        front, bounds)
+                    row.append(hv)
                 suffix = (label,) if is_dict else ()
                 values[(protocol, name, rep, *suffix)] = row
     return values
@@ -210,8 +120,7 @@ def per_run_scores(values, operators, protocols, repeats):
     return scores
 
 
-def pairwise_design(fronts, rows, protocols, n_instances, repeats, failures=None,
-                    fail_policy="zero"):
+def pairwise_design(fronts, rows, protocols, n_instances, repeats):
     """Comparacion cabeza a cabeza: marco propio de cada pareja.
 
     Es lo que seria un experimento GE con dos configuraciones: el marco es el
@@ -232,8 +141,7 @@ def pairwise_design(fronts, rows, protocols, n_instances, repeats, failures=None
             frames.append(_safe_frame(pieces, f"par {ours} vs {base} inst={index}"))
         subset = [(ours, None, "llamea", None), (base, None, "classic", None)]
         values = hv_values(fronts, subset, protocols, frames, repeats,
-                           [None], failures=failures,
-                           fail_policy=fail_policy)
+                           [None])
         scores = per_run_scores(values, subset, protocols, repeats)
         if not any(value is not None for value in scores[ours]) or \
                 not any(value is not None for value in scores[base]):
@@ -286,7 +194,7 @@ def _group_scores(scores, members):
 
 
 def group_contrasts(fronts, rows, protocols, n_instances, repeats, groups,
-                     contrasts, failures=None, fail_policy="zero"):
+                     contrasts):
     """Contraste pareado entre **grupos** de operadores.
 
     Cada grupo tiene una puntuacion por repeticion: la media de sus operadores
@@ -317,8 +225,7 @@ def group_contrasts(fronts, rows, protocols, n_instances, repeats, groups,
             pieces = [p for p in pieces if p is not None and len(p)]
             frames.append(_safe_frame(pieces, f"{left} vs {right} inst={index}"))
         values = hv_values(fronts, subset, protocols, frames, repeats,
-                            [None], failures=failures,
-                            fail_policy=fail_policy)
+                            [None])
         scores = per_run_scores(values, subset, protocols, repeats)
         left_scores = _group_scores(scores, members_left)
         right_scores = _group_scores(scores, members_right)
