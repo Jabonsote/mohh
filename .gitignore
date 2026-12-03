@@ -33,16 +33,14 @@ exp-*/
 docs/llamea-prompts/pdfs/
 *.pdf
 
-# Las corridas que generan los conjuntos de referencia: regenerables con
-# generate_reference_sets_pop.py (~75 s). Los conjuntos (P*) si se versionan.
-references_moea/**/runs/
-references_original/**/runs/
+# Conjuntos de referencia: material local, no se versiona.
+references_moea/
+references_original/
 # Nota de trabajo, no material del proyecto.
 best.md
 
 # Logs de SLURM y depuración: no se versionan.
-logs/*
-!logs/.gitkeep
+logs/
 *.out
 *.err
 mohh-eval-*
@@ -62,3 +60,9 @@ experimentos_001_002/
 
 # Notas de comandos locales, no material del proyecto.
 comandos.txt
+
+# Documentación y figuras de trabajo local, no se versionan.
+docs/
+
+# Avance de tesis y material de trabajo local, no se versiona.
+avance/
